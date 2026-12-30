@@ -60,6 +60,24 @@ jobs:
           git checkout -q FETCH_HEAD
           pipx install uv
 
+      - name: Cap the reply length
+        working-directory: bench
+        run: |
+          # OpenRouter holds the cost of the longest possible reply for every open request. With no cap
+          # that is over a million tokens each, and a few parallel requests are refused with error 402.
+          python3 - <<'PY'
+          from pathlib import Path
+          for name, old, cap in (
+              ("scripts/langchain_sql_agent.py", "        timeout=180,\n", 32000),
+              ("scripts/wwi_vn_score.py", 'response_format={"type": "json_object"}', 16000),
+          ):
+              text = Path(name).read_text()
+              assert old in text, f"{name} has changed"
+              new = old + f'        extra_body={{"max_tokens": {cap}}},\n' if old.endswith("\n") else old + f', extra_body={{"max_tokens": {cap}}}'
+              Path(name).write_text(text.replace(old, new))
+          PY
+          git diff --stat
+
       - name: Load the gold database
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,6 +130,7 @@ jobs:
         working-directory: bench
         run: |
           args=()
+          only=()
           case "$ARM" in
             b1) args+=(--brief datasets/wwi_vn200/semantic/brief.md) ;;
             b2)
@@ -119,11 +138,35 @@ jobs:
               args+=(--semantic-index output/semantic-index/wwi_b2.json)
               ;;
           esac
-          if [ "$SCOPE" = thu ]; then args+=(--only Q001 Q186 Q188); fi
-          uv run --script scripts/langchain_sql_agent.py \
-            --dataset datasets/wwi_vn200/evaluation.json --database wwi_gold \
-            --top-k 1000000 "${args[@]}" --out "output/wwi-$ARM/run$RUN.json"
-          python3 - "output/wwi-$ARM/run$RUN.json" <<'PY'
+          if [ "$SCOPE" = thu ]; then only=(--only Q001 Q186 Q188); fi
+          agent() {
+            uv run --script scripts/langchain_sql_agent.py \
+              --dataset datasets/wwi_vn200/evaluation.json --database wwi_gold \
+              --top-k 1000000 "$@"
+          }
+          out="output/wwi-$ARM/run$RUN.json"
+          agent "${args[@]}" "${only[@]}" --out "$out"
+          # Ask again only the questions the API refused or dropped. An agent that gave up stays as it is.
+          for try in 1 2; do
+            again=$(python3 - "$out" <<'PY'
+          import json, sys
+          api = ("APIStatusError", "RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError")
+          print(*(q for q, r in json.load(open(sys.argv[1])).items() if (r.get("error") or "").startswith(api)))
+          PY
+            )
+            if [ -z "$again" ]; then break; fi
+            echo "API errors, asking again (try $try): $again"
+            sleep 60
+            read -ra ids <<< "$again"
+            agent "${args[@]}" --workers 2 --only "${ids[@]}" --out "output/again.json"
+            python3 - "$out" <<'PY'
+          import json, sys
+          runs = json.load(open(sys.argv[1]))
+          runs.update(json.load(open("output/again.json")))
+          json.dump(runs, open(sys.argv[1], "w"), ensure_ascii=False, indent=1)
+          PY
+          done
+          python3 - "$out" <<'PY'
           import json, sys
           runs = json.load(open(sys.argv[1]))
           bad = {q: r.get("error") for q, r in runs.items() if not r.get("answer")}
@@ -156,6 +199,16 @@ jobs:
               if part:
                   ok = sum(bool(r["judge"].get("correct")) for r in part)
                   print(f"- {os.environ['ARM']} run{os.environ['RUN']}, {name}: {ok}/{len(part)} đúng ({100 * ok / len(part):.1f}%)")
+          PY
+
+          echo "Per question:"
+          python3 - "$out/scored_run$RUN.json" "$out/run$RUN.json" <<'PY'
+          import json, sys
+          runs = json.load(open(sys.argv[2]))
+          for r in json.load(open(sys.argv[1])):
+              tokens = sum(u.get("input_tokens", 0) for u in (runs[r["qid"]].get("usage") or {}).values())
+              print(json.dumps({"q": r["qid"], "ok": r["judge"].get("correct"), "in": tokens,
+                                "why": r["judge"].get("reason"), "answer": (r["answer"] or "")[:300]}, ensure_ascii=False))
           PY
 
       - name: Keep the results
